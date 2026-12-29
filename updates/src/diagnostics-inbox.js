@@ -1,22 +1,25 @@
 import { DIAGNOSTIC_BYTES, RETENTION_MS, parseDiagnostic } from "./diagnostics-schema.js";
-import { INCIDENT_BYTES, INCIDENT_KEEP, INCIDENT_RETENTION_MS, parseIncident } from "./incidents-schema.js";
+import { INCIDENT_BYTES, INCIDENT_KEEP, INCIDENT_RETENTION_MS, LIVE_KEEP, LIVE_READ_WINDOW_MS, LIVE_RETENTION_MS, parseIncident, parseLive } from "./incidents-schema.js";
 
 export const DIAGNOSTIC_LIMITS = Object.freeze({ uploadDay: 20, uploadMonth: 200, readDay: 100, readMonth: 1000,
-  incidentUploadDay: 40, incidentUploadMonth: 400, incidentReadDay: 400, incidentReadMonth: 6000 });
+  incidentUploadDay: 40, incidentUploadMonth: 400, incidentReadDay: 400, incidentReadMonth: 6000,
+  liveUploadDay: 1500, liveUploadMonth: 30000, liveReadDay: 2000, liveReadMonth: 45000 });
 const json = (status, body, headers = {}) => Response.json(body, { status, headers: { "Cache-Control": "no-store", ...headers } });
 export class DiagnosticsInbox {
   constructor(ctx) {
     this.ctx = ctx; this.sql = ctx.storage.sql; this.now = () => Date.now();
     this.sql.exec("CREATE TABLE IF NOT EXISTS diagnostic_reports (id TEXT PRIMARY KEY, received INTEGER NOT NULL, expires INTEGER NOT NULL, payload TEXT NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS incident_reports (id TEXT PRIMARY KEY, received INTEGER NOT NULL, expires INTEGER NOT NULL, payload TEXT NOT NULL)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS live_ticks (received INTEGER NOT NULL, expires INTEGER NOT NULL, payload TEXT NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS diagnostic_budget (kind TEXT PRIMARY KEY, day TEXT NOT NULL, month TEXT NOT NULL, daily INTEGER NOT NULL, monthly INTEGER NOT NULL)");
   }
   prune(now) {
     this.sql.exec("DELETE FROM diagnostic_reports WHERE expires <= ?", now);
     this.sql.exec("DELETE FROM incident_reports WHERE expires <= ?", now);
+    this.sql.exec("DELETE FROM live_ticks WHERE expires <= ?", now);
   }
   earliest() {
-    return [...this.sql.exec("SELECT MIN(expires) AS expires FROM (SELECT expires FROM diagnostic_reports UNION ALL SELECT expires FROM incident_reports)")][0]?.expires ?? null;
+    return [...this.sql.exec("SELECT MIN(expires) AS expires FROM (SELECT expires FROM diagnostic_reports UNION ALL SELECT expires FROM incident_reports UNION ALL SELECT expires FROM live_ticks)")][0]?.expires ?? null;
   }
   reserve(kind, now) {
     const day = new Date(now).toISOString().slice(0, 10), month = day.slice(0, 7);
@@ -39,6 +42,7 @@ export class DiagnosticsInbox {
   async fetch(request) {
     const path = new URL(request.url).pathname;
     if (path === "/incidents" || path.startsWith("/incidents/")) return this.incidents(request, path);
+    if (path === "/live") return this.live(request);
     if (path !== "/reports") return json(404, { ok: false, code: "not_found" });
     let report;
     if (request.method === "POST") {
@@ -141,5 +145,29 @@ export class DiagnosticsInbox {
       await this.schedule();
       return response;
     } catch { return json(503, { ok: false, code: "incidents_unavailable" }); }
+  }
+  /** 주행 중 1분 요약. POST /live(기기), GET /live(관리자: 최근 30분, 오래된 순). 24시간 뒤 지운다. */
+  async live(request) {
+    let tick;
+    if (request.method === "POST") {
+      try { tick = parseLive(await request.text(), this.now()); }
+      catch { return json(400, { ok: false, code: "invalid_live" }); }
+    } else if (request.method !== "GET") return json(405, { ok: false, code: "method_not_allowed" });
+    try {
+      const response = this.ctx.storage.transactionSync(() => {
+        const now = this.now(); this.prune(now);
+        if (!this.reserve(tick ? "liveUpload" : "liveRead", now)) return json(429, { ok: false, code: "quota_exceeded" });
+        if (tick) {
+          this.sql.exec("INSERT INTO live_ticks (received, expires, payload) VALUES (?, ?, ?)", now, now + LIVE_RETENTION_MS, JSON.stringify(tick));
+          this.sql.exec("DELETE FROM live_ticks WHERE rowid NOT IN (SELECT rowid FROM live_ticks ORDER BY rowid DESC LIMIT ?)", LIVE_KEEP);
+          return json(201, { ok: true, receivedAtMs: now });
+        }
+        const ticks = [...this.sql.exec("SELECT rowid AS seq, received, payload FROM live_ticks WHERE received > ? ORDER BY rowid", now - LIVE_READ_WINDOW_MS)]
+          .map(row => ({ seq: row.seq, receivedAtMs: row.received, ...JSON.parse(row.payload) }));
+        return json(200, { ok: true, ticks });
+      });
+      await this.schedule();
+      return response;
+    } catch { return json(503, { ok: false, code: "live_unavailable" }); }
   }
 }

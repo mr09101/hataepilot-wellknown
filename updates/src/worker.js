@@ -294,6 +294,7 @@ export async function handleRequest(request, env) {
   const url = new URL(request.url);
   if (url.pathname === "/updates/diagnostics") return serveDiagnostics(request, env, url);
   if (url.pathname === "/updates/incidents" || url.pathname.startsWith("/updates/incidents/")) return serveIncidents(request, env, url);
+  if (url.pathname === "/updates/live") return serveIncidents(request, env, url, "/updates/live");
   if (url.pathname === "/updates/places") return servePlaces(request, env, url);
   if (url.pathname === "/updates/" && request.method === "GET" && url.search === "") {
     return new Response(null, {
@@ -339,17 +340,17 @@ async function serveDiagnostics(request, env, url) {
 }
 
 /** 주행 이상 순간 기록. 올리기는 기기 암호, 목록·한 건 조회·한 건 삭제는 진단 관리자 암호. 같은 DO의 별도 표에 7일 보관. */
-async function serveIncidents(request, env, url) {
+async function serveIncidents(request, env, url, base = "/updates/incidents") {
   if (url.search) return jsonError(400, "invalid_query");
   if (request.headers.has("origin")) return jsonError(403, "invalid_origin");
-  if (!["GET", "POST", "DELETE"].includes(request.method)) return jsonError(405, "method_not_allowed");
+  if (!(base === "/updates/live" ? ["GET", "POST"] : ["GET", "POST", "DELETE"]).includes(request.method)) return jsonError(405, "method_not_allowed");
   const expectedHash = request.method === "POST" ? env.UPDATE_TOKEN_SHA256 : env.DIAGNOSTICS_READ_TOKEN_SHA256;
   if (!/^[0-9a-f]{64}$/.test(expectedHash ?? "") || !env.DIAGNOSTICS_INBOX?.idFromName || !env.DIAGNOSTICS_INBOX?.get) {
     return jsonError(503, "incidents_not_configured");
   }
   const token = bearerToken(request);
   if (!token || !await authenticateToken(token, expectedHash)) return unauthorized();
-  const rest = url.pathname.slice("/updates/incidents".length);
+  const rest = url.pathname.slice(base.length);
   let body;
   if (request.method === "POST") {
     if (request.headers.get("content-type") !== "application/json") return jsonError(415, "invalid_content_type");
@@ -358,7 +359,7 @@ async function serveIncidents(request, env, url) {
   } else if (request.body) return jsonError(400, "unexpected_body");
   try {
     const id = env.DIAGNOSTICS_INBOX.idFromName("hataepilot-diagnostics-inbox-v1");
-    const response = await env.DIAGNOSTICS_INBOX.get(id).fetch(new Request(`https://diagnostics.invalid/incidents${rest}`, {
+    const response = await env.DIAGNOSTICS_INBOX.get(id).fetch(new Request(`https://diagnostics.invalid${base.slice("/updates".length)}${rest}`, {
       method: request.method, ...(body !== undefined ? { body, headers: { "Content-Type": "application/json" } } : {}),
     }));
     const headers = new Headers(response.headers);

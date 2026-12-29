@@ -40,3 +40,23 @@ export function parseIncident(text, now) {
   }
   return r;
 }
+
+// 주행 중 1분 요약(실시간 감시, 2026-12-29 주인님 요청). 위치가 담기므로 24시간만 보관한다.
+export const LIVE_BYTES = 32 * 1024;
+export const LIVE_RETENTION_MS = 86400000;
+export const LIVE_KEEP = 2000;
+export const LIVE_READ_WINDOW_MS = 30 * 60000;
+
+export function parseLive(text, now) {
+  if (typeof text !== "string" || new TextEncoder().encode(text).length > LIVE_BYTES) throw Error("too_large");
+  const r = JSON.parse(text);
+  const inTime = t => int(t, now - 3600000, now + 600000);
+  if (!exactKeys(r, ["schema", "createdAtMs", "versionCode", "samples"])) throw Error("keys");
+  if (r.schema !== 1 || !inTime(r.createdAtMs) || !int(r.versionCode, 1, 2100000000)) throw Error("head");
+  if (!Array.isArray(r.samples) || r.samples.length < 1 || r.samples.length > 150) throw Error("samples");
+  for (const s of r.samples) {
+    if (!Array.isArray(s) || s.length !== SAMPLE_RANGES.length || !inTime(s[0])
+      || !SAMPLE_RANGES.every((range, i) => i === 0 || int(s[i], ...range))) throw Error("sample");
+  }
+  return r;
+}
