@@ -40,3 +40,18 @@ test("missing diagnostic configuration fails closed with no-store", async () => 
   assert.equal(response.status, 503);
   assert.equal(response.headers.get("cache-control"), "no-store");
 });
+test("incident route: device uploads only, admin reads only, forwards the id path, rejects origin and query", async () => {
+  const e = env(); const seen = [];
+  e.DIAGNOSTICS_INBOX.get = () => ({ fetch: async r => { seen.push(`${r.method} ${new URL(r.url).pathname}`); return Response.json({ ok: true }); } });
+  const at = (path, method, credential, body, extra) => new Request(`https://hataepilot.com/updates/incidents${path}`, {
+    method, headers: { ...(credential ? { Authorization: `Bearer ${credential}` } : {}),
+      ...(body ? { "Content-Type": "application/json" } : {}), ...extra }, ...(body ? { body: JSON.stringify(body) } : {}) });
+  assert.equal((await handleRequest(at("", "POST", admin, {}), e)).status, 401);
+  assert.equal((await handleRequest(at("", "GET", token), e)).status, 401);
+  assert.equal((await handleRequest(at("", "GET", admin, null, { Origin: "https://evil.invalid" }), e)).status, 403);
+  assert.equal((await handleRequest(new Request("https://hataepilot.com/updates/incidents?x=1"), e)).status, 400);
+  assert.equal(seen.length, 0);
+  assert.equal((await handleRequest(at("", "POST", token, {}), e)).status, 200);
+  assert.equal((await handleRequest(at("/abc", "GET", admin), e)).status, 200);
+  assert.deepEqual(seen, ["POST /incidents", "GET /incidents/abc"]);
+});

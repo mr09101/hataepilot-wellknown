@@ -1,14 +1,23 @@
 import { DIAGNOSTIC_BYTES, RETENTION_MS, parseDiagnostic } from "./diagnostics-schema.js";
+import { INCIDENT_BYTES, INCIDENT_KEEP, INCIDENT_RETENTION_MS, parseIncident } from "./incidents-schema.js";
 
-export const DIAGNOSTIC_LIMITS = Object.freeze({ uploadDay: 20, uploadMonth: 200, readDay: 100, readMonth: 1000 });
+export const DIAGNOSTIC_LIMITS = Object.freeze({ uploadDay: 20, uploadMonth: 200, readDay: 100, readMonth: 1000,
+  incidentUploadDay: 40, incidentUploadMonth: 400, incidentReadDay: 400, incidentReadMonth: 6000 });
 const json = (status, body, headers = {}) => Response.json(body, { status, headers: { "Cache-Control": "no-store", ...headers } });
 export class DiagnosticsInbox {
   constructor(ctx) {
     this.ctx = ctx; this.sql = ctx.storage.sql; this.now = () => Date.now();
     this.sql.exec("CREATE TABLE IF NOT EXISTS diagnostic_reports (id TEXT PRIMARY KEY, received INTEGER NOT NULL, expires INTEGER NOT NULL, payload TEXT NOT NULL)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS incident_reports (id TEXT PRIMARY KEY, received INTEGER NOT NULL, expires INTEGER NOT NULL, payload TEXT NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS diagnostic_budget (kind TEXT PRIMARY KEY, day TEXT NOT NULL, month TEXT NOT NULL, daily INTEGER NOT NULL, monthly INTEGER NOT NULL)");
   }
-  prune(now) { this.sql.exec("DELETE FROM diagnostic_reports WHERE expires <= ?", now); }
+  prune(now) {
+    this.sql.exec("DELETE FROM diagnostic_reports WHERE expires <= ?", now);
+    this.sql.exec("DELETE FROM incident_reports WHERE expires <= ?", now);
+  }
+  earliest() {
+    return [...this.sql.exec("SELECT MIN(expires) AS expires FROM (SELECT expires FROM diagnostic_reports UNION ALL SELECT expires FROM incident_reports)")][0]?.expires ?? null;
+  }
   reserve(kind, now) {
     const day = new Date(now).toISOString().slice(0, 10), month = day.slice(0, 7);
     const old = [...this.sql.exec("SELECT * FROM diagnostic_budget WHERE kind = ?", kind)][0];
@@ -20,7 +29,7 @@ export class DiagnosticsInbox {
     return true;
   }
   async schedule() {
-    const next = [...this.sql.exec("SELECT MIN(expires) AS expires FROM diagnostic_reports")][0]?.expires;
+    const next = this.earliest();
     if (next != null) {
       if (await this.ctx.storage.getAlarm() !== next) await this.ctx.storage.setAlarm(next);
     }
@@ -28,7 +37,9 @@ export class DiagnosticsInbox {
   }
   async alarm() { this.prune(this.now()); await this.schedule(); }
   async fetch(request) {
-    if (new URL(request.url).pathname !== "/reports") return json(404, { ok: false, code: "not_found" });
+    const path = new URL(request.url).pathname;
+    if (path === "/incidents" || path.startsWith("/incidents/")) return this.incidents(request, path);
+    if (path !== "/reports") return json(404, { ok: false, code: "not_found" });
     let report;
     if (request.method === "POST") {
       try {
@@ -44,7 +55,7 @@ export class DiagnosticsInbox {
         // over-budget requests before they can create/delete alarms on an empty inbox.
         if (!this.ctx.storage.transactionSync(() => this.reserve("upload", this.now())))
           return json(429, { ok: false, code: "quota_exceeded" });
-        const earliest = [...this.sql.exec("SELECT MIN(expires) AS expires FROM diagnostic_reports")][0]?.expires;
+        const earliest = this.earliest();
         const next = Math.min(earliest ?? Infinity, this.now() + RETENTION_MS);
         const current = await this.ctx.storage.getAlarm();
         if (current == null || current > next) await this.ctx.storage.setAlarm(next);
@@ -74,5 +85,61 @@ export class DiagnosticsInbox {
       await this.schedule();
       return response;
     } catch { return json(503, { ok: false, code: "diagnostics_unavailable" }); }
+  }
+  /** 이상 순간 기록. POST /incidents(기기), GET /incidents(목록), GET /incidents/<id>(한 건), DELETE /incidents/<id>. */
+  async incidents(request, path) {
+    const id = path === "/incidents" ? null : path.slice("/incidents/".length);
+    if (id !== null && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id))
+      return json(404, { ok: false, code: "not_found" });
+    let incident;
+    if (request.method === "POST") {
+      if (id !== null) return json(405, { ok: false, code: "method_not_allowed" });
+      try {
+        if (Number(request.headers.get("content-length") || 0) > INCIDENT_BYTES) throw Error("too_large");
+        incident = parseIncident(await request.text(), this.now());
+      } catch { return json(400, { ok: false, code: "invalid_incident" }); }
+    } else if (!(request.method === "GET" || (request.method === "DELETE" && id !== null)))
+      return json(405, { ok: false, code: "method_not_allowed" });
+    try {
+      if (incident) {
+        if (!this.ctx.storage.transactionSync(() => this.reserve("incidentUpload", this.now())))
+          return json(429, { ok: false, code: "quota_exceeded" });
+        const next = Math.min(this.earliest() ?? Infinity, this.now() + INCIDENT_RETENTION_MS);
+        const current = await this.ctx.storage.getAlarm();
+        if (current == null || current > next) await this.ctx.storage.setAlarm(next);
+      }
+      const response = this.ctx.storage.transactionSync(() => {
+        const now = this.now(); this.prune(now);
+        if (incident) {
+          const payload = JSON.stringify(incident);
+          const existing = [...this.sql.exec("SELECT * FROM incident_reports WHERE id = ?", incident.id)][0];
+          if (existing) {
+            if (existing.payload !== payload) return json(409, { ok: false, code: "incident_id_conflict" });
+            return json(200, { ok: true, id: existing.id, receivedAtMs: existing.received, expiresAtMs: existing.expires });
+          }
+          this.sql.exec("INSERT INTO incident_reports (id, received, expires, payload) VALUES (?, ?, ?, ?)",
+            incident.id, now, now + INCIDENT_RETENTION_MS, payload);
+          this.sql.exec("DELETE FROM incident_reports WHERE id NOT IN (SELECT id FROM incident_reports ORDER BY received DESC, rowid DESC LIMIT ?)", INCIDENT_KEEP);
+          return json(201, { ok: true, id: incident.id, receivedAtMs: now, expiresAtMs: now + INCIDENT_RETENTION_MS });
+        }
+        if (!this.reserve("incidentRead", now)) return json(429, { ok: false, code: "quota_exceeded" });
+        if (request.method === "DELETE") {
+          this.sql.exec("DELETE FROM incident_reports WHERE id = ?", id);
+          return json(200, { ok: true });
+        }
+        if (id === null) {
+          const incidents = [...this.sql.exec("SELECT id, received, expires, payload FROM incident_reports ORDER BY received DESC, rowid DESC")]
+            .map(row => { const p = JSON.parse(row.payload);
+              return { id: row.id, receivedAtMs: row.received, expiresAtMs: row.expires, createdAtMs: p.createdAtMs,
+                versionCode: p.versionCode, triggers: p.triggers }; });
+          return json(200, { ok: true, incidents });
+        }
+        const row = [...this.sql.exec("SELECT * FROM incident_reports WHERE id = ?", id)][0];
+        if (!row) return json(404, { ok: false, code: "not_found" });
+        return json(200, { ok: true, id: row.id, receivedAtMs: row.received, expiresAtMs: row.expires, incident: JSON.parse(row.payload) });
+      });
+      await this.schedule();
+      return response;
+    } catch { return json(503, { ok: false, code: "incidents_unavailable" }); }
   }
 }
