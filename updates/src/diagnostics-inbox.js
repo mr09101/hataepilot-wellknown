@@ -2,7 +2,7 @@ import { DIAGNOSTIC_BYTES, RETENTION_MS, parseDiagnostic } from "./diagnostics-s
 import { INCIDENT_BYTES, INCIDENT_KEEP, INCIDENT_RETENTION_MS, LIVE_KEEP, LIVE_READ_WINDOW_MS, LIVE_RETENTION_MS, parseIncident, parseLive } from "./incidents-schema.js";
 
 export const DIAGNOSTIC_LIMITS = Object.freeze({ uploadDay: 20, uploadMonth: 200, readDay: 100, readMonth: 1000,
-  incidentUploadDay: 40, incidentUploadMonth: 400, incidentReadDay: 400, incidentReadMonth: 6000,
+  incidentUploadDay: 40, incidentUploadMonth: 400, incidentReadDay: 1500, incidentReadMonth: 20000,
   liveUploadDay: 1500, liveUploadMonth: 30000, liveReadDay: 2000, liveReadMonth: 45000 });
 const json = (status, body, headers = {}) => Response.json(body, { status, headers: { "Cache-Control": "no-store", ...headers } });
 export class DiagnosticsInbox {
